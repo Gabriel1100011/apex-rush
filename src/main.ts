@@ -49,6 +49,7 @@ class ApexRushApp {
   private input: InputState = {
     steerLeft: false,
     steerRight: false,
+    laneDeltaQueue: 0,
     drift: false,
     nitro: false,
     touchZones: { leftActive: false, rightActive: false },
@@ -101,6 +102,7 @@ class ApexRushApp {
   private turnCalloutEl!: HTMLElement;
   private speedNumEl!: HTMLElement;
   private nitroFillEl!: HTMLElement;
+  private lanePipsEl!: HTMLElement;
   private countdownOverlayEl!: HTMLElement;
   private countdownTextEl!: HTMLElement;
 
@@ -231,8 +233,8 @@ class ApexRushApp {
 
           <div class="hud-bottom">
             <button id="drift-pad" class="action-pad drift">
-              <span>DRIFT</span>
-              <small>BRAKE</small>
+              <span>BRAKE</span>
+              <small>SLOW</small>
             </button>
 
             <div class="telemetry-box">
@@ -242,6 +244,12 @@ class ApexRushApp {
               </div>
               <div class="nitro-track">
                 <div id="nitro-fill" class="nitro-fill" style="width:55%;"></div>
+              </div>
+              <div id="lane-pips" class="lane-pips">
+                <span class="lane-pip"></span>
+                <span class="lane-pip"></span>
+                <span class="lane-pip active-fwd"></span>
+                <span class="lane-pip"></span>
               </div>
             </div>
 
@@ -284,8 +292,8 @@ class ApexRushApp {
       </div>
 
       <div class="desktop-hint">
-        <span><kbd>←</kbd><kbd>→</kbd> or <kbd>A</kbd><kbd>D</kbd> Steer</span>
-        <span><kbd>Space</kbd> Drift / Brake</span>
+        <span><kbd>←</kbd><kbd>→</kbd> or <kbd>A</kbd><kbd>D</kbd> Switch Lane</span>
+        <span><kbd>Space</kbd> Brake</span>
         <span><kbd>Shift</kbd> or <kbd>W</kbd> Nitro</span>
         <span><kbd>P</kbd> Pause</span>
       </div>
@@ -325,6 +333,7 @@ class ApexRushApp {
     this.turnCalloutEl = document.getElementById('turn-callout')!;
     this.speedNumEl = document.getElementById('speed-num')!;
     this.nitroFillEl = document.getElementById('nitro-fill')!;
+    this.lanePipsEl = document.getElementById('lane-pips')!;
     this.countdownOverlayEl = document.getElementById('countdown-overlay')!;
     this.countdownTextEl = document.getElementById('countdown-text')!;
 
@@ -334,6 +343,11 @@ class ApexRushApp {
     this.resultTitleEl = document.getElementById('result-title')!;
     this.resultStatsEl = document.getElementById('result-stats')!;
     this.resultNextBtnEl = document.getElementById('result-next-btn') as HTMLButtonElement;
+  }
+
+  private queueLaneSwitch(delta: -1 | 1): void {
+    if (this.screen !== 'racing') return;
+    this.input.laneDeltaQueue = Math.max(-3, Math.min(3, this.input.laneDeltaQueue + delta));
   }
 
   private bindEvents(): void {
@@ -382,16 +396,18 @@ class ApexRushApp {
     this.resultNextBtnEl.addEventListener('click', () => this.startRace());
     document.getElementById('result-menu-btn')!.addEventListener('click', () => this.exitToMenu());
 
-    // Multi-touch steering zones
+    // Multi-touch lane switch zones & brake/nitro pads
     const bindHold = (
       el: HTMLElement,
       set: Set<number>,
-      onUpdate: () => void
+      onUpdate: () => void,
+      onPress?: () => void
     ) => {
       el.addEventListener('pointerdown', (e) => {
         e.preventDefault();
         el.setPointerCapture(e.pointerId);
         set.add(e.pointerId);
+        onPress?.();
         onUpdate();
       });
       const release = (e: PointerEvent) => {
@@ -403,8 +419,18 @@ class ApexRushApp {
       el.addEventListener('lostpointercapture', release);
     };
 
-    bindHold(this.steerLeftEl, this.leftPointers, () => this.syncInputs());
-    bindHold(this.steerRightEl, this.rightPointers, () => this.syncInputs());
+    bindHold(
+      this.steerLeftEl,
+      this.leftPointers,
+      () => this.syncInputs(),
+      () => this.queueLaneSwitch(-1)
+    );
+    bindHold(
+      this.steerRightEl,
+      this.rightPointers,
+      () => this.syncInputs(),
+      () => this.queueLaneSwitch(1)
+    );
     bindHold(this.driftPadEl, this.driftPointers, () => this.syncInputs());
     bindHold(this.nitroPadEl, this.nitroPointers, () => this.syncInputs());
 
@@ -418,6 +444,13 @@ class ApexRushApp {
           this.togglePause();
         }
         return;
+      }
+      if (!e.repeat) {
+        if (e.code === 'ArrowLeft' || e.code === 'KeyA') {
+          this.queueLaneSwitch(-1);
+        } else if (e.code === 'ArrowRight' || e.code === 'KeyD') {
+          this.queueLaneSwitch(1);
+        }
       }
       this.keyState.add(e.code);
       this.syncInputs();
@@ -636,6 +669,7 @@ class ApexRushApp {
     this.timeRemaining = circuit.startTime;
     this.countdownTimer = 2.6;
     this.lastCountdownStep = 4;
+    this.input.laneDeltaQueue = 0;
 
     this.screen = 'countdown';
     this.garageOpen = false;
@@ -792,6 +826,15 @@ class ApexRushApp {
     this.speedNumEl.textContent = `${kmh}`;
     this.nitroFillEl.style.width = `${Math.round(this.player.nitro)}%`;
     this.nitroPadEl.classList.toggle('ready', this.player.nitro >= 15);
+
+    const pips = this.lanePipsEl.children;
+    for (let i = 0; i < pips.length; i++) {
+      const pip = pips[i];
+      pip.className = 'lane-pip';
+      if (i === this.player.laneIndex) {
+        pip.classList.add(i < 2 ? 'active-oncoming' : 'active-fwd');
+      }
+    }
 
     if (this.player.nearMissCombo > 0) {
       this.comboBannerEl.classList.remove('hidden');

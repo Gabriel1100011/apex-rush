@@ -112,6 +112,7 @@ export class Renderer25D {
     this.drawMainRoad(ctx, track);
     this.drawIntersectionDetails(ctx, track, raceTime);
     this.drawCheckpoints(ctx, track, player.nextCheckpointIndex, raceTime);
+    this.drawMagneticLaneGuide(ctx, track, player);
     this.drawSkidMarks(ctx, skids);
 
     ctx.restore();
@@ -531,6 +532,38 @@ export class Renderer25D {
 
       ctx.restore();
     }
+  }
+
+  private drawMagneticLaneGuide(
+    ctx: CanvasRenderingContext2D,
+    track: BuiltTrack,
+    player: PlayerState
+  ): void {
+    const isOncoming = player.laneIndex < 2;
+    const baseColor = isOncoming ? '251, 146, 60' : '56, 189, 248';
+    const steps = 12;
+    const stepLen = 20;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.setLineDash([12, 10]);
+
+    for (let i = 0; i < steps; i++) {
+      const s0 = player.trackS + i * stepLen;
+      const s1 = s0 + stepLen;
+      const p0 = track.sampleAt(s0);
+      const p1 = track.sampleAt(s1);
+      const alpha = (1 - i / steps) * 0.34;
+      ctx.strokeStyle = `rgba(${baseColor}, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 10;
+      ctx.beginPath();
+      ctx.moveTo(p0.x + p0.nx * player.targetLateral, p0.y + p0.ny * player.targetLateral);
+      ctx.lineTo(p1.x + p1.nx * player.targetLateral, p1.y + p1.ny * player.targetLateral);
+      ctx.stroke();
+    }
+
+    ctx.setLineDash([]);
+    ctx.restore();
   }
 
   private drawSkidMarks(ctx: CanvasRenderingContext2D, skids: SkidMark[]): void {

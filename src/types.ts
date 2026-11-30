@@ -195,6 +195,10 @@ export interface PlayerState {
   steerAngle: number; // visual wheel angle
   speed: number; // signed forward speed
   lateralSpeed: number;
+  laneIndex: number; // 0..3 across the 4 street lanes
+  prevLaneIndex: number;
+  currentLateral: number;
+  targetLateral: number;
   drifting: boolean;
   driftIntensity: number;
   nitro: number; // 0..100
@@ -259,6 +263,7 @@ export interface FloatingText {
 export interface InputState {
   steerLeft: boolean;
   steerRight: boolean;
+  laneDeltaQueue: number; // discrete lane switch requests (-1 left, +1 right)
   drift: boolean;
   nitro: boolean;
   touchZones: {

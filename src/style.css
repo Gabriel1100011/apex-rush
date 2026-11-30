@@ -766,6 +766,31 @@ body {
   transition: width 0.06s linear;
 }
 
+.lane-pips {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+  width: 100%;
+  margin-top: 2px;
+}
+
+.lane-pip {
+  height: 4px;
+  border-radius: 99px;
+  background: rgba(148, 163, 184, 0.22);
+  transition: background 0.1s ease, box-shadow 0.1s ease;
+}
+
+.lane-pip.active-fwd {
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.75);
+}
+
+.lane-pip.active-oncoming {
+  background: #fb923c;
+  box-shadow: 0 0 8px rgba(251, 146, 60, 0.8);
+}
+
 /* Result & Pause Modal */
 .modal-overlay {
   position: absolute;

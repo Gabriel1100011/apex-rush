@@ -81,6 +81,7 @@ describe('Traffic & Physics', () => {
     const input = {
       steerLeft: false,
       steerRight: false,
+      laneDeltaQueue: 0,
       drift: false,
       nitro: false,
       touchZones: { leftActive: false, rightActive: false },
@@ -108,6 +109,33 @@ describe('Traffic & Physics', () => {
     }
 
     expect(player.speed).toBeGreaterThan(250);
+    // Magnetic lock stays cleanly in starting lane 2 (+30) without steering input
+    expect(player.laneIndex).toBe(2);
+    expect(Math.abs(player.currentLateral - 30)).toBeLessThan(0.1);
+
+    // Queue a lane switch left (into oncoming lane 1: -30)
+    input.laneDeltaQueue = -1;
+    for (let i = 0; i < 30; i++) {
+      stepPlayerPhysics(
+        player,
+        car,
+        input,
+        track,
+        tm.cars,
+        cam,
+        skids,
+        particles,
+        popups,
+        1 / 60,
+        {
+          onNearMiss: () => {},
+          onCollision: () => {},
+          onCheckpoint: () => {},
+        }
+      );
+    }
+    expect(player.laneIndex).toBe(1);
+    expect(Math.abs(player.currentLateral - -30)).toBeLessThan(2);
   });
 });
 

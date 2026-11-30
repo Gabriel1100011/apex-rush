@@ -1,5 +1,4 @@
 import type {
-  BuildingBlock,
   CameraState,
   CarSpec,
   FloatingText,
@@ -10,6 +9,8 @@ import type {
   TrafficCar,
 } from '../types.ts';
 import { BuiltTrack } from './track.ts';
+
+export const PLAYER_LANE_CENTERS = [-78, -30, 30, 78] as const;
 
 export interface OBBOverlap {
   hit: boolean;
@@ -106,7 +107,6 @@ export function testOBB(
     return { hit: false, nx: 0, ny: 0, penetration: 0, clearance: maxGap };
   }
 
-  // Ensure normal points from B toward A (push A out of B)
   const dx = ax - bx;
   const dy = ay - by;
   if (dx * bestAxisX + dy * bestAxisY < 0) {
@@ -130,10 +130,11 @@ export interface PhysicsCallbacks {
 }
 
 export function createInitialPlayer(track: BuiltTrack, _car: CarSpec): PlayerState {
-  // Start slightly behind Finish Gate (s = 0) at s = totalLength - 95, facing forward in right lane
+  // Start slightly behind Finish Gate (s = 0) in Lane 2 (+30, inner forward lane)
   const startS = track.wrapS(track.totalLength - 95);
   const sp = track.sampleAt(startS);
-  const startLat = 48;
+  const startLane = 2;
+  const startLat = PLAYER_LANE_CENTERS[startLane];
 
   return {
     x: sp.x + sp.nx * startLat,
@@ -146,6 +147,10 @@ export function createInitialPlayer(track: BuiltTrack, _car: CarSpec): PlayerSta
     steerAngle: 0,
     speed: 0,
     lateralSpeed: 0,
+    laneIndex: startLane,
+    prevLaneIndex: startLane,
+    currentLateral: startLat,
+    targetLateral: startLat,
     drifting: false,
     driftIntensity: 0,
     nitro: 55,
@@ -190,9 +195,19 @@ export function stepPlayerPhysics(
     }
   }
 
-  const targetSteer = (input.steerRight ? 1 : 0) - (input.steerLeft ? 1 : 0);
-  player.steerInput += (targetSteer - player.steerInput) * Math.min(1, 16 * dt);
-  player.steerAngle = player.steerInput * 0.42;
+  // Consume discrete lane switch requests (magnet-rail steering: lane switch only!)
+  if (input.laneDeltaQueue !== 0) {
+    const nextLane = Math.max(
+      0,
+      Math.min(PLAYER_LANE_CENTERS.length - 1, player.laneIndex + input.laneDeltaQueue)
+    );
+    if (nextLane !== player.laneIndex) {
+      player.prevLaneIndex = player.laneIndex;
+      player.laneIndex = nextLane;
+      player.targetLateral = PLAYER_LANE_CENTERS[nextLane];
+    }
+    input.laneDeltaQueue = 0;
+  }
 
   // Nitro activation
   if (input.nitro && player.nitro > 2) {
@@ -201,69 +216,83 @@ export function stepPlayerPhysics(
     if (player.nitro <= 0.5) player.nitroActive = false;
   } else {
     player.nitroActive = false;
-    // Gentle passive nitro trickle at high speed
     if (player.speed > car.maxSpeed * 0.72) {
       player.nitro = Math.min(100, player.nitro + 1.8 * car.nitroGainScale * dt);
     }
   }
 
-  // Decompose velocity into car's local forward & right axes
-  const fx = Math.cos(player.angle);
-  const fy = Math.sin(player.angle);
-  const rx = -fy;
-  const ry = fx;
-
-  let vFwd = player.vx * fx + player.vy * fy;
-  let vLat = player.vx * rx + player.vy * ry;
-
-  // Drift state
-  const wantDrift = input.drift && vFwd > 140;
-  player.drifting = wantDrift && Math.abs(player.steerInput) > 0.12;
-
-  // Target speed & acceleration (auto-accelerate!)
-  const offRoadPenalty = player.offRoad ? 0.68 : 1.0;
-  const driftSpeedPenalty = wantDrift ? (Math.abs(player.steerInput) > 0.15 ? 0.84 : 0.65) : 1.0;
+  // Forward speed along the magnetic lane
+  const braking = input.drift;
   const nitroBonus = player.nitroActive ? car.nitroSpeedBonus : 0;
-  const targetMax = (car.maxSpeed + nitroBonus) * offRoadPenalty * driftSpeedPenalty;
+  const targetMax = braking ? 165 : car.maxSpeed + nitroBonus;
   const accelMult = player.nitroActive ? 1.85 : 1.0;
 
-  if (vFwd < targetMax) {
-    vFwd = Math.min(targetMax, vFwd + car.accel * accelMult * dt);
+  if (player.speed < targetMax) {
+    player.speed = Math.min(targetMax, player.speed + car.accel * accelMult * dt);
   } else {
-    const decel = wantDrift ? 320 : 190;
-    vFwd = Math.max(targetMax, vFwd - decel * dt);
+    const decel = braking ? 520 : 210;
+    player.speed = Math.max(targetMax, player.speed - decel * dt);
   }
 
-  // Steering angular velocity scaled by forward speed
-  const speedNorm = Math.min(1, Math.max(0.18, Math.abs(vFwd) / 280));
-  const driftSteerBoost = wantDrift ? 1.32 : 1.0;
-  const targetAngVel = player.steerInput * car.handling * driftSteerBoost * speedNorm;
-  player.angularVel += (targetAngVel - player.angularVel) * Math.min(1, 14 * dt);
-  player.angle = normalizeAngle(player.angle + player.angularVel * dt);
+  // Advance along track centerline arc-length s
+  const prevS = player.trackS;
+  player.trackS = track.wrapS(player.trackS + player.speed * dt);
+  const sp = track.sampleAt(player.trackS);
 
-  // Lateral grip damping (drifting lets rear slide cleanly!)
-  const grip = wantDrift ? car.driftGrip : car.normalGrip;
-  vLat *= Math.exp(-grip * dt);
+  // Magnetic pull toward target lane center
+  const prevLateral = player.currentLateral;
+  const latDiff = player.targetLateral - player.currentLateral;
+  const snapRate = 11 + car.handling * 2.2;
+  const maxStep = (320 + car.handling * 45) * dt;
+  const expStep = latDiff * Math.min(1, snapRate * dt);
+  const clampedStep =
+    Math.abs(expStep) > maxStep ? Math.sign(expStep) * maxStep : expStep;
 
-  // Reconstruct world velocity along updated car orientation
+  if (Math.abs(latDiff) < 0.8) {
+    player.currentLateral = player.targetLateral;
+  } else {
+    player.currentLateral += clampedStep;
+  }
+
+  player.lateralSpeed = (player.currentLateral - prevLateral) / Math.max(dt, 1e-4);
+  player.steerInput = Math.max(-1, Math.min(1, latDiff / 36));
+  player.steerAngle = player.steerInput * 0.42;
+  player.offRoad = false;
+
+  const prevX = player.x;
+  const prevY = player.y;
+  player.x = sp.x + sp.nx * player.currentLateral;
+  player.y = sp.y + sp.ny * player.currentLateral;
+
+  player.vx = (player.x - prevX) / Math.max(dt, 1e-4);
+  player.vy = (player.y - prevY) / Math.max(dt, 1e-4);
+
+  // Visual car yaw: nose tilts smoothly into lane switches + slight power-slide on sharp bends
+  const laneTilt = Math.max(-0.42, Math.min(0.42, latDiff * 0.0095));
+  const cornerSlip = Math.max(-0.26, Math.min(0.26, sp.curvature * player.speed * 0.14));
+  const desiredAngle = normalizeAngle(sp.angle + laneTilt + cornerSlip);
+  const angDelta = normalizeAngle(desiredAngle - player.angle);
+  player.angle = normalizeAngle(player.angle + angDelta * Math.min(1, 18 * dt));
+
+  const isSwitching = Math.abs(latDiff) > 4;
+  const cornerDrift = Math.abs(cornerSlip) > 0.12 && player.speed > 260;
+  player.drifting = (braking && player.speed > 185) || cornerDrift || (isSwitching && player.speed > 360);
+  player.driftIntensity = Math.min(
+    1,
+    Math.max(
+      Math.abs(cornerSlip) * 3.2,
+      Math.abs(player.lateralSpeed) / 340,
+      braking && player.speed > 175 ? 0.55 : 0
+    )
+  );
+
+  // Tire skid marks & smoke on snappy switches / corner slides / braking
   const nfx = Math.cos(player.angle);
   const nfy = Math.sin(player.angle);
   const nrx = -nfy;
   const nry = nfx;
 
-  player.vx = nfx * vFwd + nrx * vLat;
-  player.vy = nfy * vFwd + nry * vLat;
-  player.speed = vFwd;
-  player.lateralSpeed = vLat;
-  player.driftIntensity = Math.min(1, Math.abs(vLat) / 145);
-
-  const prevX = player.x;
-  const prevY = player.y;
-  player.x += player.vx * dt;
-  player.y += player.vy * dt;
-
-  // Drift skid marks & smoke & nitro charge
-  if (player.driftIntensity > 0.32 || player.drifting) {
+  if (player.driftIntensity > 0.34) {
     const rearOffset = -car.length * 0.36;
     const wheelHalf = car.width * 0.38;
     const lx1 = prevX + nfx * rearOffset - nrx * wheelHalf;
@@ -276,30 +305,25 @@ export function stepPlayerPhysics(
     const rx2 = player.x + nfx * rearOffset + nrx * wheelHalf;
     const ry2 = player.y + nfy * rearOffset + nry * wheelHalf;
 
-    const alpha = Math.min(0.55, 0.22 + player.driftIntensity * 0.35);
-    skids.push({ x1: lx1, y1: ly1, x2: lx2, y2: ly2, alpha, width: 3.5 });
-    skids.push({ x1: rx1, y1: ry1, x2: rx2, y2: ry2, alpha, width: 3.5 });
+    const alpha = Math.min(0.5, 0.18 + player.driftIntensity * 0.3);
+    skids.push({ x1: lx1, y1: ly1, x2: lx2, y2: ly2, alpha, width: 3.2 });
+    skids.push({ x1: rx1, y1: ry1, x2: rx2, y2: ry2, alpha, width: 3.2 });
     if (skids.length > 360) skids.splice(0, skids.length - 360);
 
-    if (Math.random() < 0.75) {
+    if (Math.random() < 0.55) {
       particles.push({
         x: lx2 + (Math.random() - 0.5) * 6,
         y: ly2 + (Math.random() - 0.5) * 6,
-        vx: -player.vx * 0.08 + (Math.random() - 0.5) * 35,
-        vy: -player.vy * 0.08 + (Math.random() - 0.5) * 35,
+        vx: -player.vx * 0.08 + (Math.random() - 0.5) * 30,
+        vy: -player.vy * 0.08 + (Math.random() - 0.5) * 30,
         z: 3,
-        vz: 18 + Math.random() * 14,
-        size: 5 + Math.random() * 5,
-        life: 0.42,
-        maxLife: 0.42,
+        vz: 16 + Math.random() * 12,
+        size: 4.5 + Math.random() * 4.5,
+        life: 0.38,
+        maxLife: 0.38,
         color: '#cbd5e1',
         kind: 'smoke',
       });
-    }
-
-    if (player.speed > 230 && player.driftIntensity > 0.36) {
-      player.nitro = Math.min(100, player.nitro + 7.5 * car.nitroGainScale * dt);
-      player.score += Math.round(35 * dt);
     }
   }
 
@@ -324,37 +348,6 @@ export function stepPlayerPhysics(
     }
   }
 
-  // Track proximity, sidewalk curb guard, & building collisions
-  const prevS = player.trackS;
-  const closest = track.findClosest(player.x, player.y, prevS);
-  player.trackS = closest.s;
-
-  const inCross = track.isInsideCrossStreet(player.x, player.y);
-  const curbLimit = track.spec.roadHalfWidth + 14;
-  player.offRoad = !inCross && Math.abs(closest.lateralOffset) > curbLimit;
-
-  // Soft outer sidewalk barrier so player never drives off the city map
-  const maxOuterWall = track.spec.roadHalfWidth + 32;
-  if (!inCross && Math.abs(closest.lateralOffset) > maxOuterWall) {
-    const sign = Math.sign(closest.lateralOffset);
-    const excess = Math.abs(closest.lateralOffset) - maxOuterWall;
-    player.x -= closest.sample.nx * sign * excess;
-    player.y -= closest.sample.ny * sign * excess;
-
-    // Project velocity back along track wall
-    const vn = player.vx * closest.sample.nx + player.vy * closest.sample.ny;
-    if (vn * sign > 0) {
-      player.vx -= closest.sample.nx * vn * 1.25;
-      player.vy -= closest.sample.ny * vn * 1.25;
-      player.vx *= 0.86;
-      player.vy *= 0.86;
-      camera.shake = Math.max(camera.shake, 4.5);
-    }
-  }
-
-  // Building AABB safety collision (for cross-street edges)
-  resolveBuildingCollisions(player, car.width * 0.52, track.buildings, camera);
-
   // Traffic Collisions & Near-Miss Weaving
   for (const tCar of traffic) {
     const res = testOBB(
@@ -371,31 +364,30 @@ export function stepPlayerPhysics(
     );
 
     if (res.hit) {
-      // Cancel pending near-miss on this car
       tCar.wasInNearMissZone = false;
       tCar.nearMissCooldown = 1.2;
 
-      // Separate player & traffic car
-      const push = res.penetration + 2;
-      player.x += res.nx * push * 0.72;
-      player.y += res.ny * push * 0.72;
-      tCar.x -= res.nx * push * 0.28;
-      tCar.y -= res.ny * push * 0.28;
+      // If sideswiping mid-lane switch, bounce magnet back to previous lane
+      if (Math.abs(player.targetLateral - player.currentLateral) > 10 && player.laneIndex !== player.prevLaneIndex) {
+        player.laneIndex = player.prevLaneIndex;
+        player.targetLateral = PLAYER_LANE_CENTERS[player.laneIndex];
+      } else {
+        // Push slightly back along lane rail so player doesn't clip through traffic
+        player.trackS = track.wrapS(player.trackS - Math.max(10, res.penetration + 3));
+        const pushSp = track.sampleAt(player.trackS);
+        player.x = pushSp.x + pushSp.nx * player.currentLateral;
+        player.y = pushSp.y + pushSp.ny * player.currentLateral;
+      }
 
       if (player.collisionCooldown <= 0) {
         const relVx = player.vx - tCar.vx;
         const relVy = player.vy - tCar.vy;
         const impact = Math.abs(relVx * res.nx + relVy * res.ny);
 
-        // Bounce impulse & pure-flow speed drop
-        const bounce = Math.max(115, impact * 0.55);
-        player.vx = player.vx * 0.56 + res.nx * bounce;
-        player.vy = player.vy * 0.56 + res.ny * bounce;
-        player.speed = Math.max(85, player.speed * 0.56);
-
-        tCar.stunTimer = 0.75;
-        tCar.vx = tCar.vx * 0.4 - res.nx * Math.min(220, impact * 0.45);
-        tCar.vy = tCar.vy * 0.4 - res.ny * Math.min(220, impact * 0.45);
+        player.speed = Math.max(85, Math.min(player.speed * 0.48, Math.max(110, tCar.speed * 0.85)));
+        tCar.stunTimer = 0.6;
+        tCar.vx = tCar.vx * 0.5 - res.nx * Math.min(180, impact * 0.35);
+        tCar.vy = tCar.vy * 0.5 - res.ny * Math.min(180, impact * 0.35);
 
         player.collisionCooldown = 0.28;
         player.nearMissCombo = 0;
@@ -436,15 +428,15 @@ export function stepPlayerPhysics(
 
         callbacks.onCollision(impact, hitX, hitY);
       }
-    } else if (res.clearance < 26 && player.speed > 235 && tCar.nearMissCooldown <= 0) {
+    } else if (res.clearance < 27 && player.speed > 225 && tCar.nearMissCooldown <= 0) {
       tCar.wasInNearMissZone = true;
     } else if (tCar.wasInNearMissZone) {
       tCar.wasInNearMissZone = false;
       tCar.nearMissCooldown = 1.4;
 
-      if (player.speed > 225) {
+      if (player.speed > 215) {
         player.nearMissCombo = Math.min(10, player.nearMissCombo + 1);
-        player.comboTimer = 3.2;
+        player.comboTimer = 3.4;
         if (player.nearMissCombo > player.maxCombo) {
           player.maxCombo = player.nearMissCombo;
         }
@@ -472,9 +464,10 @@ export function stepPlayerPhysics(
     }
   }
 
-  // Distance score tick
+  // Distance score tick (oncoming lanes earn 1.5x weave bonus!)
   if (player.speed > 150) {
-    player.score += Math.round((player.speed * dt) / 14);
+    const oncomingMult = player.laneIndex < 2 ? 1.5 : 1.0;
+    player.score += Math.round(((player.speed * dt) / 14) * oncomingMult);
   }
 
   // Checkpoint detection
@@ -483,14 +476,13 @@ export function stepPlayerPhysics(
     const len = track.totalLength;
     const dPrev = forwardArcDelta(prevS, gate.s, len);
     const dCurr = forwardArcDelta(player.trackS, gate.s, len);
-    // Crossed gate when delta flips from small positive to <= 0 (or wrapped across 0)
     const crossed =
       (dPrev >= 0 && dPrev < 280 && (dCurr <= 0 || dCurr > len - 280)) ||
-      Math.hypot(player.x - gate.center.x, player.y - gate.center.y) < gate.halfWidth * 0.85 &&
+      (Math.hypot(player.x - gate.center.x, player.y - gate.center.y) < gate.halfWidth * 0.85 &&
         Math.abs(
           (player.x - gate.center.x) * gate.tangent.x +
             (player.y - gate.center.y) * gate.tangent.y
-        ) < 42;
+        ) < 42);
 
     if (crossed) {
       const wasLastInLap = player.nextCheckpointIndex === track.checkpoints.length - 1;
@@ -513,11 +505,10 @@ export function stepPlayerPhysics(
     }
   }
 
-  // Car-aligned rotating camera update
-  // Target world rotation places car heading UP (screen -Y corresponds to world +angle)
-  const targetCamAngle = player.angle;
+  // Track-aligned rotating camera (keeps street heading steady UP while car snaps across lanes)
+  const targetCamAngle = sp.angle;
   const angDiff = normalizeAngle(targetCamAngle - camera.angle);
-  camera.angle = normalizeAngle(camera.angle + angDiff * Math.min(1, 6.2 * dt));
+  camera.angle = normalizeAngle(camera.angle + angDiff * Math.min(1, 6.8 * dt));
 
   camera.x += (player.x - camera.x) * Math.min(1, 14 * dt);
   camera.y += (player.y - camera.y) * Math.min(1, 14 * dt);
@@ -531,44 +522,4 @@ function forwardArcDelta(fromS: number, targetS: number, totalLength: number): n
   let d = targetS - fromS;
   if (d < 0) d += totalLength;
   return d;
-}
-
-function resolveBuildingCollisions(
-  player: PlayerState,
-  radius: number,
-  buildings: BuildingBlock[],
-  camera: CameraState
-): void {
-  for (const b of buildings) {
-    if (
-      player.x + radius < b.x ||
-      player.x - radius > b.x + b.w ||
-      player.y + radius < b.y ||
-      player.y - radius > b.y + b.h
-    ) {
-      continue;
-    }
-
-    const cx = Math.max(b.x, Math.min(b.x + b.w, player.x));
-    const cy = Math.max(b.y, Math.min(b.y + b.h, player.y));
-    const dx = player.x - cx;
-    const dy = player.y - cy;
-    const dist = Math.hypot(dx, dy);
-
-    if (dist < radius && dist > 1e-4) {
-      const nx = dx / dist;
-      const ny = dy / dist;
-      const pen = radius - dist;
-      player.x += nx * pen;
-      player.y += ny * pen;
-      const vn = player.vx * nx + player.vy * ny;
-      if (vn < 0) {
-        player.vx -= nx * vn * 1.4;
-        player.vy -= ny * vn * 1.4;
-        player.vx *= 0.72;
-        player.vy *= 0.72;
-        camera.shake = Math.max(camera.shake, 5.5);
-      }
-    }
-  }
 }
